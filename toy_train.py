@@ -42,7 +42,10 @@ def train(args):
     n_iters = 100000
     Dx = 10
     g_output_activation = 'linear'
-    time_steps = 100
+    if dname == 'tec':
+        time_steps = args.time_steps
+    else:
+        time_steps = 100
 
     if dname == 'AROne':
         data_dist = data_utils.AROne(
@@ -53,6 +56,11 @@ def train(args):
     elif dname == 'SineImage':
         data_dist = data_utils.SineImage(
             length=time_steps, Dx=Dx, rand_std=0.1)
+    elif dname == 'tec':
+        data_dist = data_utils.TECData(
+            args.csv_path, time_steps, batch_size, n_iters, seed=seed)
+        Dx = data_dist.Dx
+        print(f"TEC data loaded: {len(data_dist.data)} samples, Dx={Dx}, time_steps={time_steps}")
     else:
         ValueError('Data does not exist.')
 
@@ -272,11 +280,18 @@ def train(args):
 
     print("--- The entire training takes %s minutes ---" % ((time.time() - start_time) / 60.0))
 
+    # Generate and save TEC CSV after training
+    if dname == 'tec':
+        print("Generating TEC samples and saving to CSV...")
+        data_utils.save_generated_tec_csv(
+            generator, dist_z, dist_y, batch_size, time_steps, z_dims_t, y_dims,
+            data_dist, args.num_generate, args.output_path, args.output_filename)
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='cot')
     parser.add_argument('-d', '--dname', type=str, default='SineImage',
-                        choices=['SineImage', 'AROne', 'eeg'])
+                        choices=['SineImage', 'AROne', 'eeg', 'tec'])
     parser.add_argument('-t', '--test', type=str, default='cot',
                         choices=['cot'])
     parser.add_argument('-s', '--seed', type=int, default=42)
@@ -298,6 +313,16 @@ if __name__ == '__main__':
     parser.add_argument('-lr', '--lr', type=float, default=1e-3)
     parser.add_argument('-bn', '--bn', type=int, default=1,
                         help="batch norm")
+
+    # TEC dataset specific arguments
+    parser.add_argument('--csv_path', type=str, default='',
+                        help='Path to TEC CSV file (required when dname=tec)')
+    parser.add_argument('--output_path', type=str, default='./generated',
+                        help='Output directory for generated CSV')
+    parser.add_argument('--output_filename', type=str, default='generated_tec.csv',
+                        help='Output CSV filename')
+    parser.add_argument('--num_generate', type=int, default=100,
+                        help='Number of samples to generate and save to CSV')
 
     args = parser.parse_args()
 

@@ -208,6 +208,144 @@ class EEGData(NPData):
         return data
 
 
+class TECData(NPData):
+    '''
+    Data loader for TEC (Total Electron Content) CSV data.
+    Reads a CSV with a Date column, drops it, splits into non-overlapping samples,
+    normalizes, and serves batches for training.
+    '''
+
+    def __init__(self, csv_path, sample_length, batch_size, nepoch=np.inf, tensor=True, seed=0):
+        import pandas as pd
+
+        df = pd.read_csv(csv_path)
+
+        # Locate Date column (case-insensitive)
+        date_cols = [c for c in df.columns if c.lower() == 'date']
+        if not date_cols:
+            raise ValueError("CSV must contain a 'Date' column")
+        self.date_col = date_cols[0]
+
+        self.dates = df[self.date_col].tolist()
+        self.date_format = None
+        for d in self.dates:
+            if pd.notna(d):
+                self.date_format = self._infer_date_format(str(d))
+                break
+        if self.date_format is None:
+            self.date_format = '%Y/%m/%d %H:%M:%S'
+
+        # Value columns (everything except Date)
+        self.value_columns = [c for c in df.columns if c != self.date_col]
+        data = df[self.value_columns].values.astype(np.float32)
+        self.Dx = len(self.value_columns)
+
+        # Store normalization stats for denormalization
+        self.mean = data.mean(axis=0)
+        self.std = data.std(axis=0)
+        self.std[self.std == 0] = 1.0
+
+        # Normalize (same scheme as EEGData)
+        data = (data - self.mean) / (3 * self.std)
+        data = np.tanh(data)
+
+        # Split into non-overlapping samples
+        N_total = len(data)
+        n_samples = N_total // sample_length
+        data = data[:n_samples * sample_length]
+        data = data.reshape(n_samples, sample_length, self.Dx)
+
+        np.random.RandomState(seed).shuffle(data)
+        self.sample_length = sample_length
+        super().__init__(data, batch_size, nepoch, tensor)
+
+    def _infer_date_format(self, date_str):
+        if '/' in date_str:
+            base = '%Y/%m/%d %H:%M:%S'
+        elif '-' in date_str:
+            base = '%Y-%m-%d %H:%M:%S'
+        else:
+            base = '%Y/%m/%d %H:%M:%S'
+
+        # Detect zero-padding by checking the first date string.
+        # e.g. "2011/1/1 0:00:00" -> no padding for month/day/hour
+        parts = date_str.replace('-', '/').split()
+        if len(parts) >= 2:
+            date_part = parts[0].split('/')
+            time_part = parts[1].split(':')
+            if len(date_part) >= 3:
+                self.zero_pad_month = len(date_part[1]) > 1 and date_part[1].startswith('0')
+                self.zero_pad_day = len(date_part[2]) > 1 and date_part[2].startswith('0')
+            if len(time_part) >= 1:
+                self.zero_pad_hour = len(time_part[0]) > 1 and time_part[0].startswith('0')
+        else:
+            self.zero_pad_month = True
+            self.zero_pad_day = True
+            self.zero_pad_hour = True
+        return base
+
+    def format_date(self, dt):
+        """Format a datetime like the original CSV dates (with/without zero-padding)."""
+        month = f"{dt.month:02d}" if getattr(self, 'zero_pad_month', True) else str(dt.month)
+        day = f"{dt.day:02d}" if getattr(self, 'zero_pad_day', True) else str(dt.day)
+        hour = f"{dt.hour:02d}" if getattr(self, 'zero_pad_hour', True) else str(dt.hour)
+        return f"{dt.year}/{month}/{day} {hour}:{dt.minute:02d}:{dt.second:02d}"
+
+    def denormalize(self, data):
+        """Denormalize generated data back to original scale."""
+        data = np.clip(data, -0.9999, 0.9999)
+        data = np.arctanh(data)
+        data = data * (3 * self.std) + self.mean
+        return data
+
+
+def save_generated_tec_csv(generator, dist_z, dist_y, batch_size, time_steps,
+                           z_dims_t, y_dims, tec_data, num_samples,
+                           output_path, output_filename):
+    import pandas as pd
+    from datetime import datetime, timedelta
+    import os
+
+    all_dfs = []
+    samples_generated = 0
+    np.random.seed(42)
+
+    while samples_generated < num_samples:
+        z = dist_z.sample([batch_size, time_steps, z_dims_t])
+        y = dist_y.sample([batch_size, y_dims])
+        samples = generator.call(z, y, training=False).numpy()
+        samples = tec_data.denormalize(samples)
+
+        for i in range(min(batch_size, num_samples - samples_generated)):
+            sample = samples[i]
+
+            # Random start date in [2000, 2012], 2-hour intervals
+            year = np.random.randint(2000, 2013)
+            month = np.random.randint(1, 13)
+            day = np.random.randint(1, 29)
+            hour = np.random.randint(0, 12) * 2
+
+            start_dt = datetime(year, month, day, hour)
+            dates = []
+            for t in range(time_steps):
+                dt = start_dt + timedelta(hours=2 * t)
+                dates.append(tec_data.format_date(dt))
+
+            df_sample = pd.DataFrame(sample, columns=tec_data.value_columns)
+            df_sample.insert(0, tec_data.date_col, dates)
+            all_dfs.append(df_sample)
+
+            samples_generated += 1
+            if samples_generated >= num_samples:
+                break
+
+    df_all = pd.concat(all_dfs, ignore_index=True)
+    os.makedirs(output_path, exist_ok=True)
+    output_file = os.path.join(output_path, output_filename)
+    df_all.to_csv(output_file, index=False)
+    print(f"Generated {num_samples} samples ({num_samples * time_steps} rows), saved to {output_file}")
+
+
 def plot_batch(batch_series, iters, saved_file, axis=None):
     '''
     :param batch_series: a batch of sequence
